@@ -1,7 +1,7 @@
 // src/poly/draft_head_screen.cu - Universal Multi-Column m16n8k32 INT8 TC 2-Bit Shortlist + Exact Rescoring Draft Head.
 //
 // Zero edits to upstream Strata core: lives strictly in engine/src/poly/ and links only strata_kernels + GPU runtime.
-// Supports CUDA sm_75-sm_120 (m16n8k32 INT8 TC on sm_80+, bit-exact DP4A fallback on sm_75 and AMD HIP).
+// Supports CUDA sm_75-sm_120 (m16n8k32 INT8 TC on sm_80+, 4x m8n8k16 INT8 TC on sm_75, bit-exact DP4A fallback on AMD HIP).
 #include "draft_head_screen.hpp"
 
 #include "cuda_hw_topo.hpp"
@@ -526,7 +526,7 @@ __device__ __forceinline__ unsigned long long px_radix_kth(TopShared<MAX_CAND>& 
 }
 
 // ============================================================================
-// Multi-Column 2-Bit Screening Kernel (m16n8k32 INT8 TC on sm_80+, DP4A on sm_75/HIP)
+// Multi-Column 2-Bit Screening Kernel (m16n8k32 INT8 TC on sm_80+, 4x m8n8k16 INT8 TC on sm_75, DP4A on HIP)
 // Templated on G = 1 (<=8 cols), G = 2 (<=16 cols), G = 4 (<=32 cols) for minimal register & SMEM footprint.
 // ============================================================================
 
@@ -558,7 +558,7 @@ __global__ void __launch_bounds__(128) screen_score_cols_kernel(const uint4* __r
     const float ninf = __int_as_float(0xff800000);
 
     int tile = (int) blockIdx.x;
-#if !POLY_SCREEN_WMMA_GFX11
+#if !POLY_SCREEN_WMMA_GFX11 && !(defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750 && __CUDA_ARCH__ < 800)
     uint4 w[NW];
     uint32_t s[NW];
     if (tile < n_tiles) {
@@ -699,6 +699,130 @@ __global__ void __launch_bounds__(128) screen_score_cols_kernel(const uint4* __r
             w[j] = more ? wn[j] : w[j];
             s[j] = more ? sn[j] : s[j];
         }
+    }
+#elif !defined(__HIPCC__) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+    const int r = lane >> 2, t = lane & 3;
+    uint4 w_cur{};
+    uint32_t s_cur = 0;
+    if (tile < n_tiles) {
+        const size_t base0 = ((size_t) tile * kNw4 + warp * NW) * 32 + lane;
+        w_cur = sc_ldcs(wq + base0);
+        s_cur = sc_ldcs(sc + base0);
+    }
+    for (; tile < n_tiles; tile += (int) gridDim.x) {
+        const size_t base = ((size_t) tile * kNw4 + warp * NW) * 32 + lane;
+        const bool more = tile + (int) gridDim.x < n_tiles;
+        const size_t nbase = ((size_t) (tile + (int) gridDim.x) * kNw4 + warp * NW) * 32 + lane;
+        float acc[G][2][2][2];
+#pragma unroll
+        for (int cg = 0; cg < G; ++cg)
+#pragma unroll
+            for (int mi = 0; mi < 2; ++mi)
+#pragma unroll
+                for (int i = 0; i < 2; ++i) acc[cg][mi][i][0] = acc[cg][mi][i][1] = 0.0f;
+
+#pragma unroll
+        for (int j = 0; j < NW; ++j) {
+            uint4 w_nxt{};
+            uint32_t s_nxt = 0;
+            if (j + 1 < NW) {
+                w_nxt = sc_ldcs(wq + base + (size_t) (j + 1) * 32);
+                s_nxt = sc_ldcs(sc + base + (size_t) (j + 1) * 32);
+            } else if (more) {
+                w_nxt = sc_ldcs(wq + nbase);
+                s_nxt = sc_ldcs(sc + nbase);
+            }
+            const int w4 = warp * NW + j;
+            float2 sg2[2][2];
+#pragma unroll
+            for (int mi = 0; mi < 2; ++mi)
+#pragma unroll
+                for (int i = 0; i < 2; ++i) {
+                    const uint32_t sw = __shfl_sync(0xffffffffu, s_cur, 16 * mi + 8 * i + r);
+                    sg2[mi][i] = __half22float2(*reinterpret_cast<const __half2*>(&sw));
+                }
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                const int g = 2 * w4 + h;
+                const uint32_t wa = h ? w_cur.z : w_cur.x;
+                const uint32_t wb = h ? w_cur.w : w_cur.y;
+                uint32_t a[2][4];
+#pragma unroll
+                for (int mi = 0; mi < 2; ++mi)
+#pragma unroll
+                    for (int i = 0; i < 2; ++i) {
+                        const int src = 16 * mi + 8 * i + r;
+                        const uint32_t v0 = __shfl_sync(0xffffffffu, wa, src);
+                        const uint32_t v1 = __shfl_sync(0xffffffffu, wb, src);
+                        a[mi][i] = (v0 >> (2 * t)) & 0x03030303u;
+                        a[mi][2 + i] = (v1 >> (2 * t)) & 0x03030303u;
+                    }
+#pragma unroll
+                for (int cg = 0; cg < G; ++cg) {
+                    const int col = cg * 8 + r;
+                    int bw0 = 0, bw1 = 0;
+                    if (col < nc) {
+                        const int* q = reinterpret_cast<const int*>(x[(size_t) col * NB + g].qs);
+                        bw0 = sc_ldg(q + t);
+                        bw1 = sc_ldg(q + 4 + t);
+                    }
+                    const float2 dd = *reinterpret_cast<const float2*>(&xdd[g][cg * 8 + 2 * t]);
+                    const float2 xx = *reinterpret_cast<const float2*>(&xs[g][cg * 8 + 2 * t]);
+                    const float mx = -1.5f * xx.x;
+                    const float my = -1.5f * xx.y;
+#pragma unroll
+                    for (int mi = 0; mi < 2; ++mi) {
+                        int d0 = 0, d1 = 0, d2 = 0, d3 = 0;
+                        asm volatile(
+                            "mma.sync.aligned.m8n8k16.row.col.s32.u8.s8.s32 {%0,%1}, {%2}, {%3}, {%0,%1};"
+                            : "+r"(d0), "+r"(d1) : "r"(a[mi][0]), "r"(bw0));
+                        asm volatile(
+                            "mma.sync.aligned.m8n8k16.row.col.s32.u8.s8.s32 {%0,%1}, {%2}, {%3}, {%0,%1};"
+                            : "+r"(d0), "+r"(d1) : "r"(a[mi][2]), "r"(bw1));
+                        asm volatile(
+                            "mma.sync.aligned.m8n8k16.row.col.s32.u8.s8.s32 {%0,%1}, {%2}, {%3}, {%0,%1};"
+                            : "+r"(d2), "+r"(d3) : "r"(a[mi][1]), "r"(bw0));
+                        asm volatile(
+                            "mma.sync.aligned.m8n8k16.row.col.s32.u8.s8.s32 {%0,%1}, {%2}, {%3}, {%0,%1};"
+                            : "+r"(d2), "+r"(d3) : "r"(a[mi][3]), "r"(bw1));
+                        const float s0 = h ? sg2[mi][0].y : sg2[mi][0].x;
+                        const float s1 = h ? sg2[mi][1].y : sg2[mi][1].x;
+                        acc[cg][mi][0][0] = fmaf(s0, fmaf(dd.x, (float) d0, mx), acc[cg][mi][0][0]);
+                        acc[cg][mi][0][1] = fmaf(s0, fmaf(dd.y, (float) d1, my), acc[cg][mi][0][1]);
+                        acc[cg][mi][1][0] = fmaf(s1, fmaf(dd.x, (float) d2, mx), acc[cg][mi][1][0]);
+                        acc[cg][mi][1][1] = fmaf(s1, fmaf(dd.y, (float) d3, my), acc[cg][mi][1][1]);
+                    }
+                }
+            }
+            w_cur = w_nxt;
+            s_cur = s_nxt;
+        }
+#pragma unroll
+        for (int mi = 0; mi < 2; ++mi)
+#pragma unroll
+            for (int i = 0; i < 2; ++i)
+#pragma unroll
+                for (int cc = 0; cc < 2; ++cc)
+#pragma unroll
+                    for (int cg = 0; cg < G; ++cg)
+                        red[warp][cg * 8 + 2 * t + cc][16 * mi + 8 * i + r] = acc[cg][mi][i][cc];
+        __syncthreads();
+        const int row = tile * 32 + lane;
+        for (int c = warp; c < nc; c += 4) {
+            float v = (red[0][c][lane] + red[1][c][lane] + red[2][c][lane] + red[3][c][lane]) * head_scale;
+            if (row >= n_rows || !isfinite(v)) v = ninf;
+            float2* out = cand + ((size_t) c * (size_t) n_tiles + (size_t) tile) * kScreenTopPer;
+            int rank = 0;
+#pragma unroll
+            for (int j = 0; j < 32; ++j) {
+                const float vj = __shfl_sync(0xffffffffu, v, j);
+                rank += (vj > v) || (vj == v && j < lane);
+            }
+            const int nf = __popc(__ballot_sync(0xffffffffu, v > ninf));
+            if (v > ninf && rank < kScreenTopPer) out[rank] = make_float2(v, __int_as_float(row));
+            if (lane < kScreenTopPer && lane >= nf) out[lane] = make_float2(ninf, __int_as_float(tile * 32));
+        }
+        __syncthreads();
     }
 #elif POLY_SCREEN_WMMA_GFX11
     // AMD gfx11 Wave32 INT8 WMMA path (16x16x16 u8*s8 -> s32): streams 1 uint4/iter with software prefetch,
