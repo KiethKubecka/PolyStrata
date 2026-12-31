@@ -53241,6 +53241,39 @@
    "retired_in": ""
   },
   {
+    "name": "STRATA_POLY_DRAFT_SCREEN_SM75_TC",
+    "backends": [
+      "cuda-hip"
+    ],
+    "reads": [
+      {
+        "file": "engine/src/poly/draft_head_screen.cu",
+        "line": 2144,
+        "backend": "cuda-hip",
+        "fn": "env_tri"
+      }
+    ],
+    "parse": "flag",
+    "default_state": false,
+    "code_default": false,
+    "engine_sets": [],
+    "engine_defaults": [],
+    "launch_files": [],
+    "launch_sets": [],
+    "launch_reads": [],
+    "doc_mentions": [],
+    "first_commit": null,
+    "first_date": "2026-12-31",
+    "since": null,
+    "last_commit": null,
+    "last_date": "2026-12-31",
+    "status": "opt-in",
+    "owner": "poly",
+    "note": "Opt-in Turing sm_75 streaming 4x m8n8k16 INT8 Tensor Core kernel for draft_head_screen (CUDA, default OFF -> stock DP4A; SM80+ unchanged; engine/src/poly/draft_head_screen.cu).",
+    "retire_after": "",
+    "retired_in": ""
+  },
+  {
    "name": "STRATA_POLY_DRAW_TEMP",
    "backends": [
     "cuda-hip"

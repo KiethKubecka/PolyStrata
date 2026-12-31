@@ -11,7 +11,7 @@ A number or a word is set like any environment variable, for example `STRATA_KVA
 (`terminal/strata-<model>.json`), which the server passes to the engine. The Strata project's Terminal writes it there with
 `strata launch --set NAME=value`.
 
-## Switches you can turn on (597)
+## Switches you can turn on (595)
 
 Off unless you set them. The last column says where each one is described.
 
@@ -391,7 +391,6 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_POLY_CUDA_BF16_TC_R128` | on / off | NVIDIA | - |
 | `STRATA_POLY_CUDA_DRAFT_CHAIN_GRAPH` | on / off | NVIDIA | - |
 | `STRATA_POLY_CUDA_FLASH_DEC128_Q8` | on / off | NVIDIA | - |
-| `STRATA_POLY_CUDA_GDN_RO_WIDE` | on / off | NVIDIA | - |
 | `STRATA_POLY_CUDA_GDN_STATE_BF16` | on / off | NVIDIA | - |
 | `STRATA_POLY_CUDA_GDN_ZERO_COPY_SNAP` | on / off | NVIDIA | - |
 | `STRATA_POLY_CUDA_LOW_CTA_OCC` | on / off | NVIDIA | - |
@@ -403,7 +402,6 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_POLY_CUDA_Q80_WIDE_TC` | on / off | NVIDIA | - |
 | `STRATA_POLY_CUDA_QSA_TOPK_SPLIT` | on / off | NVIDIA | - |
 | `STRATA_POLY_CUDA_STEP_RMAX` | number | NVIDIA | - |
-| `STRATA_POLY_CUDA_UMA_DROP` | on / off | NVIDIA | - |
 | `STRATA_POLY_CUDA_WIDE_Q6K_R128` | on / off | NVIDIA | - |
 | `STRATA_POLY_DCUT_FORCE_MAX` | on / off | NVIDIA and AMD | - |
 | `STRATA_POLY_DCUT_MIN_SLOPE` | number | NVIDIA and AMD | - |
@@ -422,6 +420,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_POLY_DMTP_VOCAB` | number | NVIDIA and AMD | - |
 | `STRATA_POLY_DMTP_WEIGHTS` | on / off | NVIDIA and AMD, Mac | [ENGINE_OPTIONS.md](ENGINE_OPTIONS.md) |
 | `STRATA_POLY_DRAFT_SCREEN` | on / off | NVIDIA and AMD | [ENGINE_OPTIONS.md](ENGINE_OPTIONS.md) |
+| `STRATA_POLY_DRAFT_SCREEN_SM75_TC` | on / off | NVIDIA and AMD | - |
 | `STRATA_POLY_DRAW_TEMP` | number | NVIDIA and AMD | [ENGINE_OPTIONS.md](ENGINE_OPTIONS.md) |
 | `STRATA_POLY_EXTRA_VRAM_MIB` | number | NVIDIA and AMD | - |
 | `STRATA_POLY_FAIR_NO_PREEMPT_MS` | number | NVIDIA and AMD, Intel Arc, Mac | - |
@@ -456,7 +455,6 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_POLY_PREFILL_SLICE_MS` | number | NVIDIA and AMD | - |
 | `STRATA_POLY_PREFILL_UL_MIN_CHUNK` | number | NVIDIA and AMD, Intel Arc, Mac | - |
 | `STRATA_POLY_Q8_PREFILL_GRP` | on / off | NVIDIA and AMD | - |
-| `STRATA_POLY_Q8_TMA_BK64_NARROW` | on / off | NVIDIA | - |
 | `STRATA_POLY_QWEN4_DF2_GPU_RING` | text | NVIDIA | - |
 | `STRATA_POLY_SHARED_HN_SCRATCH` | on / off | NVIDIA and AMD | - |
 | `STRATA_POLY_SHARED_PREFIX_BIND` | on / off | NVIDIA and AMD | - |
@@ -615,7 +613,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_WDDM_BUDGET` | number | AMD, Intel Arc | [AMD_HIP.md](AMD_HIP.md) |
 | `STRATA_WDDM_MARGIN_MIB` | on / off | NVIDIA and AMD | [AMD_HIP.md](AMD_HIP.md) |
 
-## Switches that go back to earlier behaviour (563)
+## Switches that go back to earlier behaviour (566)
 
 These behaviours are on by default. Setting the switch returns the earlier behaviour; the notes in the register say which
 version made it the default.
@@ -972,6 +970,7 @@ version made it the default.
 | `STRATA_POLY_CUDA_DRAFT_GRAPH` | on / off | NVIDIA | - | - |
 | `STRATA_POLY_CUDA_DRAFT_ROWS_GRAPH` | on / off | NVIDIA | - | - |
 | `STRATA_POLY_CUDA_FUSE_SH_GATE_WIDE` | on / off | NVIDIA and AMD | - | - |
+| `STRATA_POLY_CUDA_GDN_RO_WIDE` | on / off | NVIDIA | - | - |
 | `STRATA_POLY_CUDA_GPU_EMBED` | on / off | NVIDIA | - | - |
 | `STRATA_POLY_CUDA_GR_PLANES_MMA` | on / off | NVIDIA and AMD | - | - |
 | `STRATA_POLY_CUDA_GR_PREFILL_OPT` | on / off | NVIDIA | - | - |
@@ -986,6 +985,7 @@ version made it the default.
 | `STRATA_POLY_CUDA_PINNED_PARK` | on / off | NVIDIA | - | - |
 | `STRATA_POLY_CUDA_PINNED_PARK_MIB` | number | NVIDIA | - | - |
 | `STRATA_POLY_CUDA_STEP_R64` | on / off | NVIDIA | - | - |
+| `STRATA_POLY_CUDA_UMA_DROP` | on / off | NVIDIA | - | - |
 | `STRATA_POLY_CUDA_VMM_INPLACE_RESIZE` | on / off | NVIDIA | - | - |
 | `STRATA_POLY_DEFER_GR` | on / off | NVIDIA and AMD | - | [AMD_IGPU_QWEN4_OPTIMIZATION.md](AMD_IGPU_QWEN4_OPTIMIZATION.md) |
 | `STRATA_POLY_DEMOTE_RECLAIM` | on / off | NVIDIA and AMD, Mac | - | - |
@@ -1073,6 +1073,7 @@ version made it the default.
 | `STRATA_POLY_Q8_PLANES` | on / off | NVIDIA and AMD | - | - |
 | `STRATA_POLY_Q8_TC` | on / off | NVIDIA and AMD | - | - |
 | `STRATA_POLY_Q8_TMA_BK64` | on / off | NVIDIA | - | - |
+| `STRATA_POLY_Q8_TMA_BK64_NARROW` | on / off | NVIDIA | - | - |
 | `STRATA_POLY_QSA_GATHER_EPOCH_REUSE` | on / off | NVIDIA and AMD | - | - |
 | `STRATA_POLY_QSA_PAIR_NVFP4` | on / off | NVIDIA and AMD | - | - |
 | `STRATA_POLY_QSA_PAIR_Q8` | on / off | NVIDIA | - | - |

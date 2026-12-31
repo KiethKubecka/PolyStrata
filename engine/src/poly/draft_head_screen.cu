@@ -2138,9 +2138,226 @@ void dispatch_pack_width(const uint8_t* head, uint32_t src_type, int64_t src_row
     }
 }
 
+
+// ============================================================================
+// Opt-in Turing sm_75 streaming 4x m8n8k16 INT8 Tensor Core kernel
+// Guarded by STRATA_POLY_DRAFT_SCREEN_SM75_TC=1 (default OFF -> stock DP4A).
+// Zero change to screen_score_cols_kernel or SM80+ SASS.
+// ============================================================================
+inline bool draft_head_screen_sm75_tc_enabled() noexcept {
+#if defined(__HIP__) || defined(__HIP_PLATFORM_AMD__)
+    return false;
+#else
+    static const bool env_on = (strata::poly::env::env_tri("STRATA_POLY_DRAFT_SCREEN_SM75_TC") == 1);
+    if (!env_on) return false;
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    static std::mutex mu;
+    static std::vector<std::pair<int, bool>> cache;
+    {
+        std::lock_guard<std::mutex> lk(mu);
+        for (const auto& kv : cache) {
+            if (kv.first == dev) return kv.second;
+        }
+    }
+    int maj = 0, minr = 0;
+    (void) cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev);
+    (void) cudaDeviceGetAttribute(&minr, cudaDevAttrComputeCapabilityMinor, dev);
+    (void) cudaGetLastError();
+    const bool is_sm75 = (maj == 7 && minr == 5);
+    {
+        std::lock_guard<std::mutex> lk(mu);
+        cache.push_back({dev, is_sm75});
+    }
+    return is_sm75;
+#endif
+}
+
+template <int N_IN, int G>
+__global__ void __launch_bounds__(128) screen_score_cols_sm75_tc_kernel(const uint4* __restrict__ wq,
+                                                                        const uint32_t* __restrict__ sc,
+                                                                        const Q81Block* x, int nc, int n_rows,
+                                                                        int64_t n_tiles, float head_scale,
+                                                                        float2* cand) {
+#if !defined(__HIPCC__) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750 && __CUDA_ARCH__ < 800
+    constexpr int kCols = 8 * G;
+    constexpr int kNw4 = screen_nw4(N_IN), NW = kNw4 / 4, NB = N_IN / 32;
+    static_assert(N_IN % 256 == 0 && NB <= 96, "rows of whole uint4 quarters, NB <= 96");
+    __shared__ __align__(16) float xs[NB][kCols], xdd[NB][kCols];
+    __shared__ float red[4][kCols][33];
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const float ninf = __int_as_float(0xff800000);
+
+    int tile = (int) blockIdx.x;
+    uint4 w_cur{};
+    uint32_t s_cur = 0;
+    if (tile < n_tiles) {
+        const size_t base0 = ((size_t) tile * kNw4 + warp * NW) * 32 + lane;
+        w_cur = sc_ldcs(wq + base0);
+        s_cur = sc_ldcs(sc + base0);
+    }
+    pdl_wait();
+    for (int i = tid; i < nc * NB; i += 128) {
+        const int c = i / NB, b = i % NB;
+        const int* q = reinterpret_cast<const int*>(x[(size_t) c * NB + b].qs);
+        int sum = 0;
+#pragma unroll
+        for (int k = 0; k < 8; ++k) sum = STRATA_DP4A(0x01010101, q[k], sum);
+        const float d8 = __low2float(x[(size_t) c * NB + b].ds);
+        xdd[b][c] = d8;
+        xs[b][c] = d8 * (float) sum;
+    }
+    for (int i = tid + nc * NB; i < kCols * NB; i += 128) {
+        const int c = i / NB, b = i % NB;
+        xdd[b][c] = 0.0f;
+        xs[b][c] = 0.0f;
+    }
+    __syncthreads();
+
+    const int r = lane >> 2, t = lane & 3;
+    for (; tile < n_tiles; tile += (int) gridDim.x) {
+        const size_t base = ((size_t) tile * kNw4 + warp * NW) * 32 + lane;
+        const bool more = tile + (int) gridDim.x < n_tiles;
+        const size_t nbase = ((size_t) (tile + (int) gridDim.x) * kNw4 + warp * NW) * 32 + lane;
+        float acc[G][2][2][2];
+#pragma unroll
+        for (int cg = 0; cg < G; ++cg)
+#pragma unroll
+            for (int mi = 0; mi < 2; ++mi)
+#pragma unroll
+                for (int i = 0; i < 2; ++i) acc[cg][mi][i][0] = acc[cg][mi][i][1] = 0.0f;
+
+#pragma unroll
+        for (int j = 0; j < NW; ++j) {
+            uint4 w_nxt{};
+            uint32_t s_nxt = 0;
+            if (j + 1 < NW) {
+                w_nxt = sc_ldcs(wq + base + (size_t) (j + 1) * 32);
+                s_nxt = sc_ldcs(sc + base + (size_t) (j + 1) * 32);
+            } else if (more) {
+                w_nxt = sc_ldcs(wq + nbase);
+                s_nxt = sc_ldcs(sc + nbase);
+            }
+            const int w4 = warp * NW + j;
+            float2 sg2[2][2];
+#pragma unroll
+            for (int mi = 0; mi < 2; ++mi)
+#pragma unroll
+                for (int i = 0; i < 2; ++i) {
+                    const uint32_t sw = __shfl_sync(0xffffffffu, s_cur, 16 * mi + 8 * i + r);
+                    sg2[mi][i] = __half22float2(*reinterpret_cast<const __half2*>(&sw));
+                }
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                const int g = 2 * w4 + h;
+                const uint32_t wa = h ? w_cur.z : w_cur.x;
+                const uint32_t wb = h ? w_cur.w : w_cur.y;
+                uint32_t a[2][4];
+#pragma unroll
+                for (int mi = 0; mi < 2; ++mi)
+#pragma unroll
+                    for (int i = 0; i < 2; ++i) {
+                        const int src = 16 * mi + 8 * i + r;
+                        const uint32_t v0 = __shfl_sync(0xffffffffu, wa, src);
+                        const uint32_t v1 = __shfl_sync(0xffffffffu, wb, src);
+                        a[mi][i] = (v0 >> (2 * t)) & 0x03030303u;
+                        a[mi][2 + i] = (v1 >> (2 * t)) & 0x03030303u;
+                    }
+#pragma unroll
+                for (int cg = 0; cg < G; ++cg) {
+                    const int col = cg * 8 + r;
+                    int bw0 = 0, bw1 = 0;
+                    if (col < nc) {
+                        const int* q = reinterpret_cast<const int*>(x[(size_t) col * NB + g].qs);
+                        bw0 = sc_ldg(q + t);
+                        bw1 = sc_ldg(q + 4 + t);
+                    }
+                    const float2 dd = *reinterpret_cast<const float2*>(&xdd[g][cg * 8 + 2 * t]);
+                    const float2 xx = *reinterpret_cast<const float2*>(&xs[g][cg * 8 + 2 * t]);
+                    const float mx = -1.5f * xx.x;
+                    const float my = -1.5f * xx.y;
+#pragma unroll
+                    for (int mi = 0; mi < 2; ++mi) {
+                        int d0 = 0, d1 = 0, d2 = 0, d3 = 0;
+                        asm volatile(
+                            "mma.sync.aligned.m8n8k16.row.col.s32.u8.s8.s32 {%0,%1}, {%2}, {%3}, {%0,%1};"
+                            : "+r"(d0), "+r"(d1) : "r"(a[mi][0]), "r"(bw0));
+                        asm volatile(
+                            "mma.sync.aligned.m8n8k16.row.col.s32.u8.s8.s32 {%0,%1}, {%2}, {%3}, {%0,%1};"
+                            : "+r"(d0), "+r"(d1) : "r"(a[mi][2]), "r"(bw1));
+                        asm volatile(
+                            "mma.sync.aligned.m8n8k16.row.col.s32.u8.s8.s32 {%0,%1}, {%2}, {%3}, {%0,%1};"
+                            : "+r"(d2), "+r"(d3) : "r"(a[mi][1]), "r"(bw0));
+                        asm volatile(
+                            "mma.sync.aligned.m8n8k16.row.col.s32.u8.s8.s32 {%0,%1}, {%2}, {%3}, {%0,%1};"
+                            : "+r"(d2), "+r"(d3) : "r"(a[mi][3]), "r"(bw1));
+                        const float s0 = h ? sg2[mi][0].y : sg2[mi][0].x;
+                        const float s1 = h ? sg2[mi][1].y : sg2[mi][1].x;
+                        acc[cg][mi][0][0] = fmaf(s0, fmaf(dd.x, (float) d0, mx), acc[cg][mi][0][0]);
+                        acc[cg][mi][0][1] = fmaf(s0, fmaf(dd.y, (float) d1, my), acc[cg][mi][0][1]);
+                        acc[cg][mi][1][0] = fmaf(s1, fmaf(dd.x, (float) d2, mx), acc[cg][mi][1][0]);
+                        acc[cg][mi][1][1] = fmaf(s1, fmaf(dd.y, (float) d3, my), acc[cg][mi][1][1]);
+                    }
+                }
+            }
+            w_cur = w_nxt;
+            s_cur = s_nxt;
+        }
+#pragma unroll
+        for (int mi = 0; mi < 2; ++mi)
+#pragma unroll
+            for (int i = 0; i < 2; ++i)
+#pragma unroll
+                for (int cc = 0; cc < 2; ++cc)
+#pragma unroll
+                    for (int cg = 0; cg < G; ++cg)
+                        red[warp][cg * 8 + 2 * t + cc][16 * mi + 8 * i + r] = acc[cg][mi][i][cc];
+        __syncthreads();
+        const int row = tile * 32 + lane;
+        for (int c = warp; c < nc; c += 4) {
+            float v = (red[0][c][lane] + red[1][c][lane] + red[2][c][lane] + red[3][c][lane]) * head_scale;
+            if (row >= n_rows || !isfinite(v)) v = ninf;
+            float2* out = cand + ((size_t) c * (size_t) n_tiles + (size_t) tile) * kScreenTopPer;
+            int rank = 0;
+#pragma unroll
+            for (int j = 0; j < 32; ++j) {
+                const float vj = __shfl_sync(0xffffffffu, v, j);
+                rank += (vj > v) || (vj == v && j < lane);
+            }
+            const int nf = __popc(__ballot_sync(0xffffffffu, v > ninf));
+            if (v > ninf && rank < kScreenTopPer) out[rank] = make_float2(v, __int_as_float(row));
+            if (lane < kScreenTopPer && lane >= nf) out[lane] = make_float2(ninf, __int_as_float(tile * 32));
+        }
+        __syncthreads();
+    }
+    pdl_trigger();
+#else
+    (void) wq; (void) sc; (void) x; (void) nc; (void) n_rows; (void) n_tiles; (void) head_scale; (void) cand;
+#endif
+}
+
 template <int N_IN>
 void dispatch_score_cols(const uint4* wq, const uint32_t* sc, const Q81Block* xc, int nc, int n_rows, int64_t tiles,
                          float head_scale, float2* cc, cudaStream_t s) {
+    if (draft_head_screen_sm75_tc_enabled()) {
+        if (nc <= 8) {
+            const dim3 grid = persistent_score_grid(screen_score_cols_sm75_tc_kernel<N_IN, 1>, tiles);
+            launch_pdl(screen_score_cols_sm75_tc_kernel<N_IN, 1>, grid, dim3(128), 0, s, wq, sc, xc, nc, n_rows, tiles,
+                       head_scale, cc);
+        } else if (nc <= 16) {
+            const dim3 grid = persistent_score_grid(screen_score_cols_sm75_tc_kernel<N_IN, 2>, tiles);
+            launch_pdl(screen_score_cols_sm75_tc_kernel<N_IN, 2>, grid, dim3(128), 0, s, wq, sc, xc, nc, n_rows, tiles,
+                       head_scale, cc);
+        } else {
+            const dim3 grid = persistent_score_grid(screen_score_cols_sm75_tc_kernel<N_IN, 4>, tiles);
+            launch_pdl(screen_score_cols_sm75_tc_kernel<N_IN, 4>, grid, dim3(128), 0, s, wq, sc, xc, nc, n_rows, tiles,
+                       head_scale, cc);
+        }
+        return;
+    }
     if (nc <= 8) {
         const dim3 grid = persistent_score_grid(screen_score_cols_kernel<N_IN, 1>, tiles);
         launch_pdl(screen_score_cols_kernel<N_IN, 1>, grid, dim3(128), 0, s, wq, sc, xc, nc, n_rows, tiles, head_scale,
